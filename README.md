@@ -13,8 +13,10 @@ A Linux desktop editor for Insta360 `.insv` footage (built and tested on the X5)
 
 ## Requirements
 
-- Linux with OpenGL 3.3.
-- Python ≥ 3.11 with PySide6, PyOpenGL and numpy.
+- Linux with a Vulkan 1.1 driver: Mesa RADV/ANV, or NVIDIA's driver. All rendering is done with Vulkan compute;
+  OpenGL isn't used.
+- Python ≥ 3.11 with PySide6 and numpy. Vulkan is reached through the system loader (`libvulkan.so.1`) with
+  `ctypes`, so there's no Python Vulkan package to install.
 - `ffmpeg`/`ffprobe` on `PATH`. Version 6.1 or newer is needed for `hstack_vaapi`; 7.1 or newer for the Vulkan
   encoders.
 - Optional GPU acceleration for decoding and encoding (see [GPU acceleration](#gpu-acceleration)). Without a GPU
@@ -23,7 +25,7 @@ A Linux desktop editor for Insta360 `.insv` footage (built and tested on the X5)
 On Arch / CachyOS:
 
 ```bash
-sudo pacman -S pyside6 python-opengl python-numpy ffmpeg libva-utils
+sudo pacman -S pyside6 python-numpy ffmpeg vulkan-icd-loader vulkan-radeon   # or vulkan-intel / nvidia-utils
 ```
 
 ## Running
@@ -77,7 +79,7 @@ resolution unless you untick that option.
 ## GPU acceleration
 
 Decoding and encoding can run on any of three GPU APIs. The stitching and reframing itself always runs on the
-GPU through OpenGL.
+GPU through Vulkan compute.
 
 | Backend | Decoding | Encoders | Hardware |
 | --- | --- | --- | --- |
@@ -95,7 +97,8 @@ GPU through OpenGL.
 - **Command line.** Use `--hwaccel {auto,cuda,vaapi,vulkan,none}` and `--encoder …`. `python3 -m ext360 info VID.insv`
   lists which backends and encoders work.
 - **Environment.** `EXT360_HWACCEL` overrides the choice (e.g. `none` to force the CPU).
-  `EXT360_CUDA_DEVICE` and `EXT360_VULKAN_DEVICE` pick the GPU index (default 0).
+  `EXT360_CUDA_DEVICE` and `EXT360_VULKAN_DEVICE` pick the GPU index. `EXT360_VULKAN_DEVICE` also chooses the
+  GPU that renders; without it the first discrete GPU is used.
 
 Measured on a Radeon RX 9070 XT, exporting a 60 s 1080p clip from 8K X5 footage:
 
@@ -191,10 +194,20 @@ python3 -m ext360 export project.e360 --encoder prores_ks_vulkan --prores-profil
 - `ext360/media.py` decodes with ffmpeg on CUDA, VA-API, Vulkan or the CPU. Both lens tracks are decoded and
   scaled on the GPU and placed side by side; VA-API does that on the GPU too, the others on the CPU. The result is
   piped out as NV12 frames.
-- `ext360/glrender.py` holds the fragment shader. For each output pixel it computes a view ray (rectilinear,
-  stereographic or equirectangular), rotates it by the keyframed view and samples the lens model. Exports
-  render offscreen, convert to NV12 on the GPU and pipe the frames to ffmpeg. The preview and the export use
-  the same shader, so what you see is what you get.
+- `ext360/vkrender.py` runs one Vulkan compute shader per frame (`ext360/vk.py` is a small `ctypes` layer
+  over the Vulkan API).
+  - For each output pixel the shader computes a view ray (rectilinear, stereographic or equirectangular),
+    rotates it by the keyframed view and samples the lens model.
+  - It writes the result straight in the format needed: RGBA for the preview, NV12 for H.264/HEVC, or 10-bit
+    4:2:2 / 4:4:4 for ProRes. Wide, small outputs are supersampled to avoid aliasing.
+  - The preview and the export use the same shader, so what you see is what you get.
+  - Exports need no display at all, so the command line also works over SSH or on a headless machine.
+  - It runs on the GPU's compute-only queue, so it doesn't stall behind ffmpeg's Vulkan decode/encode work.
+- `ext360/vkshader.py` generates the shader source from the lens model's GLSL.
+  - `ext360/shaders/reproject.spv` is the compiled SPIR-V, committed so users don't need a shader compiler.
+  - After changing the shader or the lens model, run `python3 tools/build_shaders.py`; it needs `glslc` from
+    `shaderc`. If the committed build is stale and `glslc` is installed, the app recompiles into
+    `~/.cache/ext360/`.
 - `ext360/spherical.py` injects the 360° metadata boxes into the MP4 without loading the media data.
 
 Tests: `python3 -m unittest discover -s tests -v`. Set `EXT360_SAMPLE=/path/to/file.insv` to include a check

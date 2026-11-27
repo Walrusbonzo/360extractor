@@ -380,9 +380,8 @@ class Lens:
 
         All pixel quantities are normalised by S, so they are valid for any decoded
         frame size; the host sets ``u_lens_size`` to the current S in pixels.
-        Vectors are tuples of python floats (set with glUniform{3,4}fv /
-        QOpenGLShaderProgram.setUniformValue(name, QVector4D(*v)) etc.); u_lens_type
-        is an int.  The rig-wide ``u_lens_inv_dist`` / ``u_lens_blend`` are included
+        Vectors are tuples of python floats and u_lens_type is an int; the Vulkan
+        renderer packs them into its uniform block (see vkshader.pack_params).  The rig-wide ``u_lens_inv_dist`` / ``u_lens_blend`` are included
         too (from ``stitch_distance`` / ``blend_deg``) so merging the dicts of both
         lenses yields a complete set.
         """

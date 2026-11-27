@@ -14,16 +14,6 @@ import os
 import sys
 
 
-def _gl_format():
-    from PySide6.QtGui import QSurfaceFormat
-
-    fmt = QSurfaceFormat()
-    fmt.setVersion(3, 3)
-    fmt.setProfile(QSurfaceFormat.OpenGLContextProfile.CoreProfile)
-    fmt.setSwapInterval(1)
-    QSurfaceFormat.setDefaultFormat(fmt)
-
-
 def _console_progress(label: str):
     import time
 
@@ -65,15 +55,11 @@ def cmd_remux(a):
 
 
 def cmd_equirect(a):
-    from PySide6.QtGui import QGuiApplication
-
     from . import media
     from .insv import probe
     from .project import View
     from .render import ClipJob, full_equirect_clip, render_clip
 
-    _gl_format()
-    app = QGuiApplication(sys.argv[:1])  # noqa: F841 (needed for the GL context)
     info = probe(a.video)
     clip = full_equirect_clip(info, View(a.yaw, a.pitch, a.roll, 360.0), a.start, a.end)
     hw = media.detect_hwaccel(info, a.hwaccel)
@@ -90,15 +76,11 @@ def cmd_equirect(a):
 def cmd_export(a):
     import re
 
-    from PySide6.QtGui import QGuiApplication
-
     from . import media
     from .insv import probe
     from .project import Project
-    from .render import ClipJob, OffscreenGL, render_clip
+    from .render import ClipJob, new_renderer, render_clip
 
-    _gl_format()
-    app = QGuiApplication(sys.argv[:1])  # noqa: F841
     proj = Project.load(a.project)
     info = probe(proj.source)
     s = proj.export
@@ -110,7 +92,7 @@ def cmd_export(a):
         enc = media.default_encoder(hw)
     print(f"decode: {media.HW_SHORT[hw]}, encode: {media.ENCODERS[enc]}", file=sys.stderr)
     stem = os.path.splitext(os.path.basename(proj.source))[0]
-    gl = OffscreenGL()
+    renderer = new_renderer()
     for clip in proj.clips:
         if a.clip and clip.name not in a.clip:
             continue
@@ -119,9 +101,9 @@ def cmd_export(a):
         w, h = (a.equirect_width, a.equirect_width // 2) if clip.projection == "equirect" else (s.width, s.height)
         job = ClipJob(clip, out, w, h, enc, s.quality, s.full_res_decode, level=proj.level, hwaccel=hw,
                       prores_profile=a.prores_profile or s.prores_profile)
-        render_clip(info, job, _console_progress(clip.name), gl)
+        render_clip(info, job, _console_progress(clip.name), renderer)
         print(out)
-    gl.close()
+    renderer.close()
 
 
 def cmd_gui(path: str | None):
@@ -129,7 +111,6 @@ def cmd_gui(path: str | None):
 
     from .ui.main_window import MainWindow
 
-    _gl_format()
     app = QApplication(sys.argv[:1])
     app.setApplicationName("360 Extractor")
     app.setOrganizationName("ext360")

@@ -383,7 +383,8 @@ class MainWindow(QMainWindow):
         return px - px % 4
 
     def _show_decoder(self):
-        self.lbl_info.setText(f"{self.info.describe()} · decode: {media.HW_SHORT[self.hw]}")
+        render = "Vulkan" if self.viewer.renderer else "unavailable"
+        self.lbl_info.setText(f"{self.info.describe()} · decode: {media.HW_SHORT[self.hw]} · render: {render}")
         if self.hw_pref not in ("auto", self.hw):
             self.statusBar().showMessage(
                 f"{media.HWACCELS[self.hw_pref]} isn't available for this file here; using {media.HW_SHORT[self.hw]}.",
@@ -933,16 +934,16 @@ class MainWindow(QMainWindow):
             return
         outputs = []
         self._begin_export()
-        gl = None
+        rdr = None
         try:
-            gl = render.OffscreenGL()
+            rdr = render.new_renderer()
             for n, (clip, out) in enumerate(zip(clips, targets), 1):
                 w, h = (dlg.equirect_width(), dlg.equirect_width() // 2) if clip.projection == "equirect" else (s.width, s.height)
                 job = render.ClipJob(clip, out, w, h, s.encoder, s.quality, s.full_res_decode, level=self.project.level,
                                      hwaccel=self.hw, prores_profile=s.prores_profile)
                 pd, cb = self._progress(f"Exporting {clip.name} ({n}/{len(clips)})")
                 try:
-                    render.render_clip(self.info, job, cb, gl)
+                    render.render_clip(self.info, job, cb, rdr)
                 finally:
                     pd.close()
                 outputs.append(out)
@@ -962,8 +963,8 @@ class MainWindow(QMainWindow):
             self._error("Export failed", str(e))
             return
         finally:
-            if gl:
-                gl.close()
+            if rdr:
+                rdr.close()
             self._end_export()
         QMessageBox.information(self, "Export finished", "Wrote:\n" + "\n".join(outputs))
 
@@ -979,7 +980,7 @@ class MainWindow(QMainWindow):
                 QMessageBox.StandardButton.Yes:
             return
         self._begin_export()
-        gl = None
+        rdr = None
         try:
             if dlg.mode() == "remux":
                 pd, cb = self._progress("Lossless remux (stream copy)")
@@ -995,13 +996,13 @@ class MainWindow(QMainWindow):
                 start, end = (self.mark_in, self.mark_out) if (has_marks and dlg.marks_only.isChecked()) else (0.0, None)
                 clip = render.full_equirect_clip(self.info, view, start, end)
                 w = dlg.equi.currentData()
-                gl = render.OffscreenGL()
+                rdr = render.new_renderer()
                 pd, cb = self._progress("Rendering 360° video")
                 try:
                     job = render.ClipJob(clip, out, w, w // 2, dlg.enc.encoder(), dlg.enc.quality(), True,
                                          level=self.project.level, hwaccel=self.hw,
                                          prores_profile=dlg.enc.prores_profile())
-                    render.render_clip(self.info, job, cb, gl)
+                    render.render_clip(self.info, job, cb, rdr)
                 finally:
                     pd.close()
         except render.Cancelled:
@@ -1012,8 +1013,8 @@ class MainWindow(QMainWindow):
             self._error("Export failed", str(e))
             return
         finally:
-            if gl:
-                gl.close()
+            if rdr:
+                rdr.close()
             self._end_export()
         QMessageBox.information(self, "Export finished", f"Wrote:\n{out}")
 

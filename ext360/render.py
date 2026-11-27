@@ -28,45 +28,6 @@ class Cancelled(Exception):
     pass
 
 
-class OffscreenGL:
-    """A GL 3.3 core context on an offscreen surface (needs a Q(Gui)Application)."""
-
-    def __init__(self):
-        from PySide6.QtGui import QOffscreenSurface, QOpenGLContext, QSurfaceFormat
-
-        fmt = QSurfaceFormat()
-        fmt.setVersion(3, 3)
-        fmt.setProfile(QSurfaceFormat.OpenGLContextProfile.CoreProfile)
-        self.ctx = QOpenGLContext()
-        self.ctx.setFormat(fmt)
-        if not self.ctx.create():
-            raise RuntimeError("could not create an OpenGL 3.3 context")
-        self.surface = QOffscreenSurface()
-        self.surface.setFormat(self.ctx.format())
-        self.surface.create()
-        self.make_current()
-
-    def make_current(self):
-        if not self.ctx.makeCurrent(self.surface):
-            raise RuntimeError("could not make the OpenGL context current")
-        from OpenGL import GL
-
-        while GL.glGetError() != GL.GL_NO_ERROR:  # drop errors left over by other GL users
-            pass
-
-    def done(self):
-        self.ctx.doneCurrent()
-
-    def close(self):
-        """Release the context and surface (call before the application exits)."""
-        if self.ctx is not None:
-            self.ctx.doneCurrent()
-            self.ctx.deleteLater()
-            self.surface.destroy()
-            self.surface.deleteLater()
-            self.ctx = None
-
-
 @dataclass
 class ClipJob:
     clip: Clip
@@ -82,18 +43,29 @@ class ClipJob:
 
 
 def output_size(clip: Clip, width: int, height: int) -> tuple[int, int]:
+    """Frame size actually rendered: width a multiple of 4 and height even (YUV packing)."""
     if clip.projection == "equirect":
-        return width - width % 2, (width // 2) - (width // 2) % 2
-    return width - width % 2, height - height % 2
+        width -= width % 4
+        return width, (width // 2) - (width // 2) % 2
+    return width - width % 4, height - height % 2
 
 
-def render_clip(info: InsvInfo, job: ClipJob, progress: ProgressFn, gl: OffscreenGL | None = None) -> None:
-    from . import glrender
+def new_renderer():
+    """A Vulkan renderer for exports (reuse it across clips; close() when done)."""
+    from .vk import VulkanError
+    from .vkrender import Renderer
+
+    try:
+        return Renderer()
+    except VulkanError as e:
+        raise RuntimeError(f"Vulkan is needed for rendering but isn't usable here ({e}). Install your GPU's "
+                           "Vulkan driver (e.g. vulkan-radeon, vulkan-intel or nvidia-utils).") from e
+
+
+def render_clip(info: InsvInfo, job: ClipJob, progress: ProgressFn, renderer=None) -> None:
     from .spherical import inject_spherical
+    from .vkrender import lens_setup
 
-    own_gl = gl is None
-    gl = gl or OffscreenGL()
-    gl.make_current()
     clip = job.clip
     w, h = output_size(clip, job.width, job.height)
     fps = info.fps
@@ -106,11 +78,10 @@ def render_clip(info: InsvInfo, job: ClipJob, progress: ProgressFn, gl: Offscree
         raise ValueError(f"{media.ENCODERS.get(job.encoder, job.encoder)} can't encode {w}×{h} "
                          f"(max {limit} px); choose an HEVC encoder or a smaller size.")
 
-    renderer = glrender.SphereRenderer()
-    glsl, lenses = glrender.lens_setup(info)
-    renderer.configure(info, glsl, merge_uniforms(lenses))
-    renderer.set_mipmaps(True)
-    out = glrender.FrameOutput(w, h, media.output_pix_fmt(job.encoder, job.prores_profile))
+    own_renderer = renderer is None
+    renderer = renderer or new_renderer()
+    renderer.configure(info, lens_setup(info))
+    pix_fmt = media.output_pix_fmt(job.encoder, job.prores_profile)
 
     tmp_path = _tmp_name(job.out_path, ".part" + (os.path.splitext(job.out_path)[1] or ".mp4"))
     audio_path = None
@@ -135,15 +106,12 @@ def render_clip(info: InsvInfo, job: ClipJob, progress: ProgressFn, gl: Offscree
                 raise RuntimeError("decoder stalled")
             if frame is None:
                 break
-            # The progress callback may run the GUI event loop, and the preview
-            # widget makes its own context current when it repaints.
-            gl.make_current()
             renderer.upload(frame.lens_px, frame.data)
             t = info.frame_to_time(frame.index)
             view = clip.view_at(t)
             fov = 360.0 if clip.projection == "equirect" else view.fov
             m = view.matrix() if job.level is None else job.level @ view.matrix()
-            writer.put(bytes(out.render(renderer, m, fov, clip.projection)))
+            writer.put(bytes(renderer.render(m, fov, clip.projection, w, h, pix_fmt)))
             done += 1
             el = time.monotonic() - t0
             if not progress(done, n, f"{done}/{n} frames · {done / max(el, 1e-6):.1f} fps"):
@@ -170,11 +138,8 @@ def render_clip(info: InsvInfo, job: ClipJob, progress: ProgressFn, gl: Offscree
         reader.close()
         if audio_path and os.path.exists(audio_path):
             os.unlink(audio_path)
-        gl.make_current()
-        out.delete()
-        renderer.delete()
-        if own_gl:
-            gl.close()
+        if own_renderer:
+            renderer.close()
 
 
 def full_equirect_clip(info: InsvInfo, view: View, start: float = 0.0, end: float | None = None) -> Clip:
@@ -186,17 +151,6 @@ def full_equirect_clip(info: InsvInfo, view: View, start: float = 0.0, end: floa
     v = view.copy()
     v.fov = 360.0
     return Clip(name="360", start=start, end=end, keyframes=[Keyframe(start, v, "hold")], projection="equirect")
-
-
-def merge_uniforms(lenses) -> dict:
-    """Combine per-lens uniform dicts into one name->value mapping."""
-    if isinstance(lenses, dict):
-        return lenses
-    merged: dict = {}
-    for i, lens in enumerate(lenses):
-        for k, v in lens.uniforms().items():
-            merged[k.replace("{i}", str(i))] = v
-    return merged
 
 
 def _tmp_name(path: str, suffix: str = ".part.mp4") -> str:

@@ -153,11 +153,12 @@ class ProResTest(unittest.TestCase):
         self.assertEqual(media.encode_command("/o.mp4", 64, 64, Fraction(30), "libx264", 20)[-3:-1], ["-f", "mp4"])
 
     def test_frame_sizes(self):
-        from ext360.glrender import frame_bytes
+        from ext360.vkrender import frame_bytes
 
         self.assertEqual(frame_bytes(1920, 1080, "nv12"), 1920 * 1080 * 3 // 2)
         self.assertEqual(frame_bytes(1920, 1080, "yuv422p10le"), 1920 * 1080 * 4)
         self.assertEqual(frame_bytes(1920, 1080, "yuv444p10le"), 1920 * 1080 * 6)
+        self.assertEqual(frame_bytes(1920, 1080, "rgba"), 1920 * 1080 * 4)
 
 
 if __name__ == "__main__":

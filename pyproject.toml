@@ -8,10 +8,13 @@ version = "0.1.0"
 description = "Linux editor for Insta360 .insv footage: cut clips, reframe with keyframed view angles and zoom, export flat or 360° video"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["PySide6>=6.5", "PyOpenGL>=3.1", "numpy>=1.24"]
+dependencies = ["PySide6>=6.5", "numpy>=1.24"]
 
 [project.scripts]
 ext360 = "ext360.__main__:main"
 
 [tool.setuptools.packages.find]
 include = ["ext360*"]
+
+[tool.setuptools.package-data]
+ext360 = ["shaders/*"]

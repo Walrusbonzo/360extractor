@@ -1,21 +1,23 @@
-"""Interactive 360° viewer: drag to look around, wheel to zoom, shift-drag to roll."""
+"""Interactive 360° viewer: drag to look around, wheel to zoom, shift-drag to roll.
+
+Frames are reprojected by the Vulkan renderer (vkrender) and drawn as an image,
+so the widget itself needs no OpenGL.
+"""
 
 from __future__ import annotations
 
 import math
 
 import numpy as np
-from OpenGL import GL
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPen
-from PySide6.QtOpenGLWidgets import QOpenGLWidget
+from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen
+from PySide6.QtWidgets import QWidget
 
-from ..glrender import SphereRenderer, lens_setup
+from .. import vkrender
 from ..project import FOV_LIMITS, View
-from ..render import merge_uniforms
 
 
-class Viewer(QOpenGLWidget):
+class Viewer(QWidget):
     viewEdited = Signal(object)  # View, emitted while the user drags/zooms
     errorOccurred = Signal(str)
 
@@ -23,10 +25,10 @@ class Viewer(QOpenGLWidget):
         super().__init__(parent)
         self.setMinimumSize(320, 180)
         self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
-        self.renderer: SphereRenderer | None = None
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+        self.renderer: vkrender.Renderer | None = None
+        self.render_error = ""
         self.info = None
-        self._pending_config = False
-        self._pending_frame = None
         self.view = View()
         self.projection = "rectilinear"
         self.aspect = 16 / 9
@@ -35,16 +37,37 @@ class Viewer(QOpenGLWidget):
         self.hud_lines: list[str] = []
         self.badge = ""
         self._drag = None
+        self._frame_serial = 0
+        self._image_key = None
+        self._image: QImage | None = None
+        self._image_bytes = b""
 
     # ------------------------------------------------------------------ API
+    def _ensure_renderer(self) -> bool:
+        if self.renderer is None and not self.render_error:
+            try:
+                self.renderer = vkrender.Renderer()
+            except Exception as e:  # no Vulkan driver/device: say so instead of crashing
+                self.render_error = (f"Vulkan is needed for the preview but isn't usable here ({e}). "
+                                     "Install your GPU's Vulkan driver.")
+                self.errorOccurred.emit(self.render_error)
+        return self.renderer is not None
+
     def set_source(self, info) -> None:
         self.info = info
-        self._pending_config = True
-        self._pending_frame = None
+        if self._ensure_renderer():
+            try:
+                self.renderer.configure(info)
+            except Exception as e:
+                self.errorOccurred.emit(str(e))
+        self._image = None
         self.update()
 
     def show_frame(self, frame) -> None:
-        self._pending_frame = frame
+        if self.renderer is None:
+            return
+        self.renderer.upload(frame.lens_px, frame.data)
+        self._frame_serial += 1
         self.update()
 
     def set_view(self, view: View, projection: str | None = None) -> None:
@@ -65,12 +88,13 @@ class Viewer(QOpenGLWidget):
         self.overview = on
         self.update()
 
-    # ------------------------------------------------------------------ GL
-    def initializeGL(self) -> None:
-        self.renderer = SphereRenderer()
+    def grab_view(self) -> QImage:
+        """The widget as it would appear on screen (for tests and screenshots)."""
+        return self.grab().toImage()
 
+    # ------------------------------------------------------------------ painting
     def _frame_rect(self) -> tuple[int, int, int, int]:
-        """Letterboxed viewport (x, y, w, h) in device pixels matching the output aspect."""
+        """Letterboxed picture (x, y, w, h) in device pixels matching the output aspect."""
         dpr = self.devicePixelRatioF()
         W, H = int(self.width() * dpr), int(self.height() * dpr)
         aspect = 2.0 if (self.overview or self.projection == "equirect") else self.aspect
@@ -82,49 +106,43 @@ class Viewer(QOpenGLWidget):
             h = int(w / aspect)
         return (W - w) // 2, (H - h) // 2, max(w, 1), max(h, 1)
 
-    def paintGL(self) -> None:
-        # GL drawing happens inside QPainter's native-painting bracket so the HUD
-        # can be painted on top with QPainter afterwards.
+    def _current_image(self, w: int, h: int) -> QImage | None:
+        r = self.renderer
+        if r is None or not r.has_frame:
+            return None
+        if self.overview:
+            key = ("overview", self.level.tobytes(), w, h, self._frame_serial)
+        else:
+            v = self.view
+            key = (v.yaw, v.pitch, v.roll, v.fov, self.projection, self.level.tobytes(), w, h, self._frame_serial)
+        if key != self._image_key:
+            try:
+                if self.overview:
+                    buf = r.render(self.level, 360.0, "equirect", w, h, "rgba", supersample=1)
+                else:
+                    n = min(2, vkrender.supersampling(self.projection, self.view.fov, w, r.lens_px))
+                    buf = r.render(self.level @ self.view.matrix(), self.view.fov, self.projection, w, h, "rgba",
+                                   supersample=n)
+            except Exception as e:
+                self.render_error = str(e)
+                self.errorOccurred.emit(str(e))
+                return None
+            self._image_bytes = bytes(buf)
+            self._image = QImage(self._image_bytes, w, h, w * 4, QImage.Format.Format_RGBA8888)
+            self._image.setDevicePixelRatio(self.devicePixelRatioF())
+            self._image_key = key
+        return self._image
+
+    def paintEvent(self, _event) -> None:
         p = QPainter(self)
-        p.beginNativePainting()
-        try:
-            self._paint_gl()
-        finally:
-            p.endNativePainting()
+        p.fillRect(self.rect(), QColor(18, 18, 20))
+        dpr = self.devicePixelRatioF()
+        x, y, w, h = self._frame_rect()
+        img = self._current_image(w, h)
+        if img is not None:
+            p.drawImage(QPointF(x / dpr, y / dpr), img)
         self._paint_hud(p)
         p.end()
-
-    def _paint_gl(self) -> None:
-        while GL.glGetError() != GL.GL_NO_ERROR:  # ignore errors left by Qt's own GL use
-            pass
-        dpr = self.devicePixelRatioF()
-        GL.glViewport(0, 0, int(self.width() * dpr), int(self.height() * dpr))
-        GL.glClearColor(0.07, 0.07, 0.08, 1)
-        GL.glClear(GL.GL_COLOR_BUFFER_BIT)
-        r = self.renderer
-        if r is None:
-            return
-        try:
-            if self._pending_config and self.info is not None:
-                glsl, lenses = lens_setup(self.info)
-                r.configure(self.info, glsl, merge_uniforms(lenses))
-                self._pending_config = False
-            if self._pending_frame is not None and r.prog:
-                f = self._pending_frame
-                self._pending_frame = None
-                r.upload(f.lens_px, f.data)
-        except Exception as e:  # shader/lens problems should not kill the UI
-            self._pending_config = False
-            self.errorOccurred.emit(str(e))
-            return
-        if r.has_frame and r.prog:
-            x, y, w, h = self._frame_rect()
-            GL.glViewport(x, y, w, h)
-            if self.overview:
-                r.draw(self.level, 360.0, "equirect", w, h)
-            else:
-                r.draw(self.level @ self.view.matrix(), self.view.fov, self.projection, w, h)
-            GL.glViewport(0, 0, int(self.width() * dpr), int(self.height() * dpr))
 
     def _paint_hud(self, p: QPainter) -> None:
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -161,8 +179,9 @@ class Viewer(QOpenGLWidget):
             p.drawText(QPointF(x + w - bw, y + 12 + fm.ascent()), self.badge)
         if not (self.renderer and self.renderer.has_frame):
             p.setPen(QColor(150, 150, 150))
-            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter,
-                       "Open an Insta360 .insv file (File ▸ Open, or drag it here)" if self.info is None else "Loading…")
+            msg = ("Open an Insta360 .insv file (File ▸ Open, or drag it here)" if self.info is None else
+                   self.render_error or "Loading…")
+            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, msg)
 
     # ------------------------------------------------------------------ interaction
     def _limits(self):
