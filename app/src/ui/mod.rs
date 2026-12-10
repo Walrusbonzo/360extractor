@@ -45,6 +45,7 @@ use crate::render;
 use crate::settings::Settings;
 use audio::AudioPlayer;
 use clip_panel::ClipPanel;
+pub use export_dialog::VideoExportSettings;
 use export_dialog::{ExportVideoDialog, VideoMode};
 use export_panel::ExportPanel;
 use timeline::{fmt_time, Timeline};
@@ -1104,7 +1105,7 @@ impl App {
             return;
         }
         let has_marks = self.mark_in.is_some() && self.mark_out.is_some();
-        self.dialog = Some(Dialog::ExportVideo(Box::new(ExportVideoDialog::new(&self.project, has_marks, self.decode.pipe_hw()))));
+        self.dialog = Some(Dialog::ExportVideo(Box::new(ExportVideoDialog::new(&self.settings.video_export, &self.project, has_marks, self.decode.pipe_hw()))));
     }
 
     fn start_clip_export(&mut self, ids: Vec<String>) {
@@ -1173,6 +1174,8 @@ impl App {
     }
 
     fn video_dialog_accepted(&mut self, dlg: ExportVideoDialog) {
+        self.settings.video_export = dlg.remember();
+        self.settings.save();
         let info = self.info.clone().unwrap();
         let out = PathBuf::from(dlg.path.trim());
         let job = match dlg.mode {

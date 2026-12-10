@@ -145,7 +145,8 @@ Choose an **Apple ProRes** encoder in the export panel or the full-video export 
 
 ## Exporting the whole video
 
-*File ▸ Export full video* offers two modes:
+*File ▸ Export full video* (Ctrl+Shift+E) offers two modes. It reopens with the choices of the last export, including
+the folder:
 
 - **Lossless MP4.** The original video and audio are copied bit-for-bit, without Insta360's proprietary trailer.
   The picture is still the raw fisheye from each lens (track 1 front, track 2 rear), because combining them

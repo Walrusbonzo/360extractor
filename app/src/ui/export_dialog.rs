@@ -6,6 +6,7 @@ use egui::{RichText, Ui};
 use ext360_core::project::{ExportSettings, Project};
 use ext360_core::AudioCodec;
 use ext360_media::{self as media, HwAccel};
+use serde::{Deserialize, Serialize};
 
 pub(super) const SIZE_PRESETS: [(&str, u32, u32); 8] = [
     ("1920 × 1080  (16:9 Full HD)", 1920, 1080),
@@ -133,10 +134,44 @@ fn buttons(ui: &mut Ui, ok: &str) -> Option<bool> {
     r
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum VideoMode {
     Remux,
     Equirect,
+}
+
+/// The full-video dialog's last choices, used every time it opens.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VideoExportSettings {
+    pub mode: VideoMode,
+    pub width: u32,
+    /// An encoder name, or "auto" for the best GPU encoder.
+    pub encoder: String,
+    pub quality: i32,
+    pub prores_profile: String,
+    pub audio: AudioCodec,
+    pub centre_on_view: bool,
+    pub marks_only: bool,
+    /// Folder of the last export ("" = next to the video).
+    pub folder: String,
+}
+
+impl Default for VideoExportSettings {
+    fn default() -> Self {
+        VideoExportSettings {
+            mode: VideoMode::Remux,
+            width: EQUI_WIDTHS[0].1,
+            encoder: "auto".into(),
+            quality: crate::render::EQUIRECT_QUALITY,
+            prores_profile: "hq".into(),
+            audio: AudioCodec::Copy,
+            centre_on_view: true,
+            marks_only: false,
+            folder: String::new(),
+        }
+    }
 }
 
 /// Whole-file export: lossless remux, or a 360° equirectangular video.
@@ -154,20 +189,46 @@ pub struct ExportVideoDialog {
 }
 
 impl ExportVideoDialog {
-    pub fn new(project: &Project, has_marks: bool, hw: HwAccel) -> Self {
+    /// The dialog with the last choices `s`, saving next to the video unless a folder was used before.
+    pub fn new(s: &VideoExportSettings, project: &Project, has_marks: bool, hw: HwAccel) -> Self {
         let src = Path::new(&project.source);
-        let path = src.with_extension("mp4").to_string_lossy().into_owned();
-        ExportVideoDialog {
-            mode: VideoMode::Remux,
-            equi_width: EQUI_WIDTHS[0].1,
-            // 360° exports default to a higher quality than clips.
-            enc: EncoderBox { quality: crate::render::EQUIRECT_QUALITY, ..EncoderBox::new(&project.export, hw) },
-            use_view: true,
-            marks_only: false,
+        let name = src.file_name().unwrap_or_default();
+        let path = if s.folder.is_empty() { src.to_path_buf() } else { Path::new(&s.folder).join(name) };
+        let enc = ExportSettings {
+            encoder: s.encoder.clone(),
+            quality: s.quality,
+            prores_profile: s.prores_profile.clone(),
+            audio: s.audio,
+            ..Default::default()
+        };
+        let mut dlg = ExportVideoDialog {
+            mode: s.mode,
+            equi_width: if EQUI_WIDTHS.iter().any(|e| e.1 == s.width) { s.width } else { EQUI_WIDTHS[0].1 },
+            enc: EncoderBox::new(&enc, hw),
+            use_view: s.centre_on_view,
+            marks_only: s.marks_only && has_marks,
             has_marks,
-            path,
+            path: path.to_string_lossy().into_owned(),
             source: project.source.clone(),
             error: String::new(),
+        };
+        dlg.fix_path();
+        dlg
+    }
+
+    /// The choices to use next time.
+    pub fn remember(&self) -> VideoExportSettings {
+        VideoExportSettings {
+            mode: self.mode,
+            width: self.equi_width,
+            encoder: self.enc.encoder.clone(),
+            quality: self.enc.quality,
+            prores_profile: self.enc.prores_profile.clone(),
+            audio: self.enc.audio,
+            centre_on_view: self.use_view,
+            // Off when there were no marks to use, so a stale choice isn't kept.
+            marks_only: self.marks_only && self.has_marks,
+            folder: Path::new(self.path.trim()).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
         }
     }
 
@@ -282,5 +343,38 @@ impl ExportVideoDialog {
             }
         });
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_dialog_reopens_with_last_choices() {
+        let project = Project::new("/videos/VID_1.insv");
+        let s = VideoExportSettings {
+            mode: VideoMode::Equirect,
+            width: 3840,
+            quality: 18,
+            audio: AudioCodec::Pcm24,
+            centre_on_view: false,
+            marks_only: true,
+            folder: "/exports".into(),
+            ..Default::default()
+        };
+        let dlg = ExportVideoDialog::new(&s, &project, true, HwAccel::None);
+        assert_eq!(Path::new(&dlg.path).parent(), Some(Path::new("/exports")));
+        assert!(dlg.path.contains("VID_1_360."), "{}", dlg.path);
+        let again = dlg.remember();
+        assert_eq!(VideoExportSettings { encoder: s.encoder.clone(), ..again.clone() }, s);
+
+        // Without In/Out marks, "only between the marks" is off and not kept.
+        let dlg = ExportVideoDialog::new(&s, &project, false, HwAccel::None);
+        assert!(!dlg.marks_only && !dlg.remember().marks_only);
+
+        // First use: remux, saved next to the video.
+        let dlg = ExportVideoDialog::new(&VideoExportSettings::default(), &project, false, HwAccel::None);
+        assert_eq!(dlg.path, "/videos/VID_1.mp4");
     }
 }

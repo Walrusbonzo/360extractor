@@ -6,7 +6,7 @@ use ext360_core::gyro::{StabMode, StabSettings};
 
 use ext360_core::project::ExportSettings;
 
-use crate::ui::ExportScope;
+use crate::ui::{ExportScope, VideoExportSettings};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -23,6 +23,8 @@ pub struct Settings {
     pub export_scope: ExportScope,
     /// Width of 360° clip exports.
     pub equirect_width: u32,
+    /// The full-video export dialog's last choices.
+    pub video_export: VideoExportSettings,
 }
 
 impl Default for Settings {
@@ -36,6 +38,7 @@ impl Default for Settings {
             export: ExportSettings::default(),
             export_scope: ExportScope::All,
             equirect_width: 5760,
+            video_export: VideoExportSettings::default(),
         }
     }
 }
