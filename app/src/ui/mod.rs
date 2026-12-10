@@ -315,8 +315,12 @@ impl App {
             proj.stab = self.settings.stab;
         }
         // The export panel always starts from its last choices.
-        let out_dir = std::mem::take(&mut proj.export.out_dir);
-        proj.export = ext360_core::project::ExportSettings { out_dir, ..self.settings.export.clone() };
+        // Until a folder has been chosen, keep the project's.
+        let mut export = self.settings.export.clone();
+        if export.out_dir.is_empty() {
+            export.out_dir = std::mem::take(&mut proj.export.out_dir);
+        }
+        proj.export = export;
         proj.source = abs.to_string_lossy().into_owned();
         self.project = proj;
         self.settings.last_dir = path.parent().map(Path::to_path_buf);

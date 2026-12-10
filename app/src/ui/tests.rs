@@ -198,7 +198,7 @@ fn gui_edit_play_export() {
     assert_eq!(loaded.clips[0].keyframes.len(), 2);
 
     // Export the clip from the export panel.
-    h.state_mut().project.export.out_dir = out.to_string_lossy().into_owned();
+    h.state_mut().settings.export.out_dir = out.to_string_lossy().into_owned();
     h.state_mut().settings.export.width = 640;
     h.state_mut().settings.export.height = 360;
     h.state_mut().settings.export.audio = ext360_core::AudioCodec::Pcm24;
@@ -224,5 +224,6 @@ fn gui_edit_play_export() {
     }
     let saved = crate::settings::Settings::load();
     assert_eq!((saved.export.width, saved.export.audio), (640, ext360_core::AudioCodec::Pcm24), "export choices remembered");
+    assert_eq!(saved.export.out_dir, out.to_string_lossy(), "export folder remembered");
     eprintln!("exported {}", video.display());
 }

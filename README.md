@@ -64,8 +64,8 @@ install -Dm644 app/assets/ext360.svg ~/.local/share/icons/hicolor/scalable/apps/
 7. **Export** from the panel at the bottom right: choose all clips or the selected one, the frame size, encoder
    and quality (or a ProRes profile), then press *Export* (Ctrl+E). The clips can also be joined into one file
    without re-encoding. Audio is copied from the source or written as 16/24-bit PCM in a `.mov`. The panel keeps
-   your last choices for every video; the folder defaults to the video's folder
-   (or a `clips` folder inside it, if there is one).
+   your last choices, folder included, for every video. Until a folder is chosen it defaults to the video's
+   folder (or a `clips` folder inside it, if there is one).
 8. **Save** the project with Ctrl+S, as a small JSON `.e360` file next to the video.
 
 *View ▸ Preview quality* sets the preview resolution. Exports decode at full resolution.

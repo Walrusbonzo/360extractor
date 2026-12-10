@@ -44,12 +44,15 @@ pub struct PanelEvents {
 }
 
 impl ExportPanel {
-    /// The last choices from `settings`, with the project's export folder.
+    /// The last choices from `settings` (the folder falls back to the project's, then the video's).
     pub fn new(settings: &Settings, project: &Project, hw: HwAccel) -> Self {
         let s = &settings.export;
         let size = SIZE_PRESETS.iter().position(|&(_, w, h)| (w, h) == (s.width, s.height)).unwrap_or(SIZE_PRESETS.len() - 1);
-        let out = &project.export.out_dir;
-        let dir = if out.is_empty() { default_dir(&project.source) } else { out.clone() };
+        let dir = [&s.out_dir, &project.export.out_dir]
+            .into_iter()
+            .find(|d| !d.is_empty())
+            .cloned()
+            .unwrap_or_else(|| default_dir(&project.source));
         ExportPanel {
             scope: settings.export_scope,
             size,
@@ -79,7 +82,6 @@ impl ExportPanel {
     pub fn store(&self, settings: &mut Settings, project: &mut ExportSettings) {
         self.apply(project);
         self.apply(&mut settings.export);
-        settings.export.out_dir.clear();
         settings.export_scope = self.scope;
         settings.equirect_width = self.equirect_width();
     }

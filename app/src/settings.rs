@@ -18,7 +18,7 @@ pub struct Settings {
     pub last_dir: Option<PathBuf>,
     /// Used for newly opened videos: the last choice made in the editor.
     pub stab: StabSettings,
-    /// The export panel's last choices, used for every video opened (`out_dir` unused).
+    /// The export panel's last choices, folder included, used for every video opened.
     pub export: ExportSettings,
     pub export_scope: ExportScope,
     /// Width of 360° clip exports.
