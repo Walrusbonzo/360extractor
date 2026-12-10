@@ -1,0 +1,8 @@
+[package]
+name = "ext360-media"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ext360-core.workspace = true
+anyhow.workspace = true

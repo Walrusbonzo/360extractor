@@ -1,0 +1,9 @@
+[package]
+name = "ext360-gpu"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ext360-core.workspace = true
+anyhow.workspace = true
+ash = "0.38"

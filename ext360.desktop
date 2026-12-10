@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=360 Extractor
+Comment=Cut, reframe and stabilise Insta360 .insv videos
+Exec=ext360 %f
+Icon=ext360
+Terminal=false
+Categories=AudioVideo;Video;AudioVideoEditing;
+MimeType=video/mp4;
+StartupWMClass=ext360

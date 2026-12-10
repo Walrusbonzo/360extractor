@@ -1,0 +1,27 @@
+[package]
+name = "ext360"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "ext360"
+path = "src/main.rs"
+
+[dependencies]
+ext360-core.workspace = true
+ext360-media.workspace = true
+ext360-gpu.workspace = true
+ext360-av.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap = { version = "4", features = ["derive"] }
+eframe = { version = "0.33", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts"] }
+egui = "0.33"
+# eframe leaves the wgpu backend choice to the app: Vulkan only (no OpenGL).
+wgpu = { version = "27", default-features = false, features = ["vulkan", "wgsl", "std"] }
+rfd = "0.15"
+cpal = "0.16"
+
+[dev-dependencies]
+egui_kittest = { version = "0.33", features = ["wgpu", "snapshot", "eframe"] }

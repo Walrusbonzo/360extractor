@@ -1,0 +1,15 @@
+[package]
+name = "ext360-av"
+version.workspace = true
+edition.workspace = true
+description = "In-process decoding with FFmpeg's libraries (Vulkan Video), for zero-copy rendering"
+
+[dependencies]
+ext360-core.workspace = true
+ext360-gpu.workspace = true
+anyhow.workspace = true
+ash = "0.38"
+
+[build-dependencies]
+bindgen = "0.72"
+pkg-config = "0.3"
