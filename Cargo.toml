@@ -17,7 +17,10 @@ anyhow = "1"
 
 [profile.release]
 opt-level = 3
-debug = 1
+# No debug info in release builds, and symbols stripped. For profiling, add it back for one
+# build: CARGO_PROFILE_RELEASE_DEBUG=1 CARGO_PROFILE_RELEASE_STRIP=none cargo build --release
+debug = false
+strip = "symbols"
 
 [profile.dev]
 opt-level = 1
