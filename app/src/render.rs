@@ -1,4 +1,4 @@
-//! Offline rendering: clips and full-length 360° exports, plus lossless remux.
+//! Offline rendering: clips, still images and full-length 360° exports, plus lossless remux.
 //!
 //! Frames are decoded (in-process with Vulkan Video, or by ffmpeg), reprojected
 //! on the GPU with the same shader as the preview, read back in the encoder's
@@ -17,8 +17,8 @@ use ext360_core::gyro::{MotionTrack, StabSettings, Stabilizer};
 use ext360_core::insv::InsvInfo;
 use ext360_core::lens::lenses_for_info;
 use ext360_core::project::{Clip, Easing, Keyframe, View};
-use ext360_core::{AudioCodec, Mat3, Projection, Uniforms};
-use ext360_gpu::Renderer;
+use ext360_core::{AudioCodec, Mat3, PixFmt, Projection, Uniforms};
+use ext360_gpu::{fine_supersampling, Renderer};
 use ext360_media as media;
 
 use crate::decode::{Decode, Reader};
@@ -245,7 +245,10 @@ pub fn render_clip(info: &InsvInfo, job: &ClipJob, progress: &mut dyn Progress, 
                 Err(_) => bail!("decoder stalled"),
             };
             let frame_index = frame.index();
-            frame.upload(renderer)?;
+            // A photo is the same picture every time: upload it once.
+            if done == 0 || !info.photo {
+                frame.upload(renderer)?;
+            }
             let view = clip.view_at(info.frame_to_time(frame_index));
             let fov = if clip.projection == Projection::Equirect { 360.0 } else { view.fov };
             let base = job.stab.as_ref().map(|s| s.base(frame_index)).or(job.level);
@@ -254,7 +257,8 @@ pub fn render_clip(info: &InsvInfo, job: &ClipJob, progress: &mut dyn Progress, 
                 Some(l) => mul(l, &view.matrix()),
                 None => view.matrix(),
             };
-            let buf = renderer.render(&m, fov, clip.projection, w, h, pix_fmt, None)?.to_vec();
+            let samples = info.photo.then(|| fine_supersampling(clip.projection, fov, w, lens_px));
+            let buf = renderer.render(&m, fov, clip.projection, w, h, pix_fmt, samples)?.to_vec();
             writer.put(buf)?;
             done += 1;
             let el = t0.elapsed().as_secs_f64().max(1e-6);
@@ -303,8 +307,81 @@ pub fn full_equirect_clip(info: &InsvInfo, view: View, start: f64, end: Option<f
     c
 }
 
+/// How [`render_still`] frames a picture.
+pub struct StillView {
+    pub view: View,
+    pub projection: Projection,
+    pub width: u32,
+    pub height: u32,
+    pub stab: Option<Arc<Stabilizer>>,
+    pub decode: Decode,
+}
+
+/// Whether `path` has an extension that [`render_still`] can write.
+pub fn is_still_path(path: &Path) -> bool {
+    still_args(path).is_some()
+}
+
+/// ffmpeg output options for a still, by file extension.
+fn still_args(path: &Path) -> Option<&'static [&'static str]> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "jpg" | "jpeg" => Some(&["-vf", "scale=out_color_matrix=bt601:out_range=pc,format=yuvj420p", "-c:v", "mjpeg", "-q:v", "2"]),
+        "png" => Some(&["-c:v", "png", "-pix_fmt", "rgb24"]),
+        _ => None,
+    }
+}
+
+/// Render frame `index` as a JPEG or PNG.
+pub fn render_still(info: &InsvInfo, s: &StillView, index: u64, out: &Path, renderer: &mut Renderer) -> Result<()> {
+    let codec = still_args(out).ok_or_else(|| anyhow!("{}: the output must be a .jpg or .png file", out.display()))?;
+    let mut reader = Reader::open(info, index, info.lens_size, s.decode, Some(1), 1, true).context("starting the decoder")?;
+    let frame = match reader.get(Some(Duration::from_secs(60))) {
+        Ok(Some(f)) => f,
+        Ok(None) => bail!("could not decode frame {index}: {}", reader.error()),
+        Err(_) => bail!("decoder stalled"),
+    };
+    frame.upload(renderer)?;
+    let m = match &s.stab {
+        Some(st) => mul(&st.base(index), &s.view.matrix()),
+        None => s.view.matrix(),
+    };
+    renderer.set_rolling_shutter(s.stab.as_ref().map_or([0.0; 3], |st| st.rolling(index)));
+    let samples = fine_supersampling(s.projection, s.view.fov, s.width, info.lens_size);
+    let rgba = renderer.render(&m, s.view.fov, s.projection, s.width, s.height, PixFmt::Rgba, Some(samples))?;
+    reader.close();
+
+    let ext = out.extension().unwrap_or_default().to_string_lossy();
+    let mut tmp = TempFile(Some(tmp_name(out, &format!(".part.{ext}"))));
+    let tmp_path = tmp.0.clone().unwrap();
+    let size = format!("{}x{}", s.width, s.height);
+    let mut enc = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", &size, "-i", "pipe:0"])
+        .args(codec)
+        .args(["-frames:v", "1", "-f", "image2", "-update", "1"])
+        .arg(&tmp_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("starting ffmpeg")?;
+    // At "-v error" ffmpeg writes far less than a pipe holds, so this can't block on stderr.
+    let written = enc.stdin.take().unwrap().write_all(rgba);
+    let res = enc.wait_with_output()?;
+    if !res.status.success() {
+        let err = String::from_utf8_lossy(&res.stderr);
+        bail!("writing {}: {}", out.display(), err.trim().lines().last().unwrap_or("ffmpeg failed"));
+    }
+    written.context("sending the picture to ffmpeg")?;
+    std::fs::rename(&tmp_path, out).with_context(|| format!("writing {}", out.display()))?;
+    tmp.0 = None;
+    Ok(())
+}
+
 /// Lossless stream-copy of the .insv into a standard MP4.
 pub fn run_remux(info: &InsvInfo, out_path: &Path, progress: &mut dyn Progress) -> Result<()> {
+    if info.photo {
+        bail!("this is a photo; only videos can be remuxed");
+    }
     let mut tmp = TempFile(Some(tmp_name(out_path, ".part.mp4")));
     let tmp_path = tmp.0.clone().unwrap();
     let mut cmd = media::remux_command(info, &tmp_path);

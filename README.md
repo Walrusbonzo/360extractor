@@ -1,6 +1,6 @@
 # 360 Extractor
 
-A Linux desktop editor for Insta360 `.insv` footage, written in Rust and tested with the X5. You can:
+A Linux desktop editor for Insta360 `.insv` footage and `.insp` photos, written in Rust and tested with the X5. You can:
 
 - **Cut clips** from the timeline (mark in/out, trim by dragging).
 - **Reframe** each clip: choose the viewing angle (yaw, pitch, roll) and zoom (field of view).
@@ -8,6 +8,8 @@ A Linux desktop editor for Insta360 `.insv` footage, written in Rust and tested 
 - **Stabilise** shaky footage, **lock the horizon** and correct **rolling shutter** using the camera's motion
   sensors.
 - **Export** clips as flat videos (16:9, 9:16, square, custom), as wide or "tiny planet" shots, or as 360° videos.
+- **Animate photos**: an `.insp` photo can be cut, keyframed and exported like a video.
+- **Save still images** from a video or photo on the command line.
 - **Export the whole recording** as a lossless MP4 or as a 360° video for VLC and YouTube.
 
 ## Requirements
@@ -28,6 +30,7 @@ sudo pacman -S rust clang ffmpeg vulkan-icd-loader vulkan-radeon   # or vulkan-i
 cargo build --release
 ./target/release/ext360                         # open the editor
 ./target/release/ext360 VID.insv                # open a video
+./target/release/ext360 IMG.insp                # open a photo
 ./target/release/ext360 project.e360            # open a saved project
 ```
 
@@ -42,7 +45,7 @@ install -Dm644 app/assets/ext360.svg ~/.local/share/icons/hicolor/scalable/apps/
 
 ## Editing workflow
 
-1. **Open** an `.insv` file (*File ▸ Open* or drag and drop). The camera model, lens calibration and GPU decoding
+1. **Open** an `.insv` or `.insp` file (*File ▸ Open* or drag and drop). The camera model, lens calibration and GPU decoding
    are detected automatically.
 2. **Level the horizon.** With *Horizon lock* on this is automatic. Otherwise, if the camera was mounted tilted,
    roll the view (Shift-drag) until the horizon is straight and press **H** (*View ▸ Set level*). Yaw then pans
@@ -67,6 +70,12 @@ install -Dm644 app/assets/ext360.svg ~/.local/share/icons/hicolor/scalable/apps/
    your last choices, folder included, for every video. Until a folder is chosen it defaults to the video's
    folder (or a `clips` folder inside it, if there is one).
 8. **Save** the project with Ctrl+S, as a small JSON `.e360` file next to the video.
+
+### Photos
+
+A photo behaves like a 30-second video in which nothing moves (longer if a project's clips need it), at 30 fps. For
+another frame rate, add `"photo_fps": 59.94` at the top level of the `.e360` file or use `ext360 export --fps 59.94`.
+Horizon lock works for photos. *Smooth* and *Lock direction* have no effect, and exports have no audio.
 
 *View ▸ Preview quality* sets the preview resolution. Exports decode at full resolution.
 
@@ -167,9 +176,20 @@ ext360 equirect VID.insv out_360.mp4 --stabilize smooth --horizon-lock --rolling
 ext360 export project.e360 --out clips/ --hwaccel cuda --encoder hevc_nvenc
 ext360 export project.e360 --encoder prores_ks_vulkan --prores-profile hq
 ext360 export project.e360 --audio pcm24
+ext360 export photo.e360 --fps 59.94     # a project whose source is an .insp photo
 ```
 
-`equirect` has stabilisation off by default; `export` uses the project's settings. `ext360 <command> --help`
+`still` saves reframed images from a video or photo, as `.jpg` or `.png`:
+
+```bash
+ext360 still IMG.insp out.jpg --yaw 30 --pitch -10 --fov 100 --size 3840x2160 --horizon-lock
+ext360 still IMG.insp planet.png --projection stereographic --pitch -90 --fov 280 --size 2160x2160
+ext360 still VID.insv out.jpg --time 12.5
+ext360 still VID.insv out.jpg --time 3 --time 12.5           # out_00003.000.jpg, out_00012.500.jpg
+ext360 still VID.insv out.jpg --every 10 --start 5 --end 60  # one image every 10 s
+```
+
+`equirect` and `still` have stabilisation off by default; `export` uses the project's settings. `ext360 <command> --help`
 lists every option.
 
 ## How it works
@@ -184,6 +204,8 @@ lists every option.
 
 - `core/src/insv.rs` reads the stream layout with ffprobe and decodes Insta360's trailer, which holds the camera
   model, firmware and per-lens calibration. `core/src/gyro.rs` reads its 1 kHz gyro and accelerometer samples.
+- An `.insp` photo is a JPEG of both fisheyes side by side plus the same kind of trailer. Its lenses are in the
+  opposite order to the X5's video tracks.
 - `core/src/lens.rs` builds the lens model from the calibration: a unified-sphere (Mei) projection with
   Insta360's distortion terms. The seam is stitched at an assumed 30 m, so very near objects can show parallax.
 - `gpu/shaders/reproject.comp` computes a view ray for each output pixel (rectilinear, stereographic or

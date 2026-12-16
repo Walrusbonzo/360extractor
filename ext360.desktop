@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=360 Extractor
-Comment=Cut, reframe and stabilise Insta360 .insv videos
+Comment=Cut, reframe and stabilise Insta360 .insv videos and .insp photos
 Exec=ext360 %f
 Icon=ext360
 Terminal=false

@@ -409,8 +409,9 @@ fn select_offset(meta: &Metadata) -> Result<Offset> {
     bail!("no usable offset string{detail}")
 }
 
-/// True if calibration lens 0 is stored in video track 1.
-fn track_reversed(meta: &Metadata) -> bool {
+/// True if calibration lens 0 is stored in video track 1 (the right half of the
+/// side-by-side frame). X5 videos are like this; X5 photos are not.
+pub(crate) fn track_reversed(meta: &Metadata) -> bool {
     if meta.get(&80) != Some(&PbValue::Int(1)) {
         // 1 = TRACK0_STREAM10
         return false;

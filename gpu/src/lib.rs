@@ -9,5 +9,5 @@ pub mod render;
 pub mod shader;
 pub mod vk;
 
-pub use render::{generic_lens_values, supersampling, GpuFrame, ImageSource, PlaneCopy, Renderer};
+pub use render::{fine_supersampling, generic_lens_values, supersampling, GpuFrame, ImageSource, PlaneCopy, Renderer};
 pub use vk::{Buffer, ComputeKernel, Context, ExternalDevice, QueueLock};

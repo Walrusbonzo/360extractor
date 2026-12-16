@@ -1,9 +1,12 @@
-//! Reading Insta360 .insv files.
+//! Reading Insta360 .insv videos and .insp photos.
 //!
 //! An .insv file is an ordinary ISO-BMFF/MP4 container. Recent dual-lens cameras
 //! (X4, X5) store each fisheye lens as its own HEVC video track; older ones store
 //! both fisheyes side by side in a single track. After `moov` Insta360 appends a
 //! proprietary trailer holding lens calibration and other metadata.
+//!
+//! An .insp photo is a JPEG of both fisheyes side by side, followed by the same
+//! kind of trailer (without the index record that videos have).
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -49,6 +52,16 @@ impl Rational {
             (Some(n), None) => Self::new(n, 1),
             _ => Self::ZERO,
         }
+    }
+
+    /// A frame rate from a decimal: 59.94, 29.97, 23.976 etc. become the exact NTSC rates.
+    pub fn from_fps(fps: f64) -> Self {
+        for base in [24, 30, 48, 60, 120, 240] {
+            if (fps - base as f64 * 1000.0 / 1001.0).abs() < 0.005 {
+                return Self::new(base * 1000, 1001);
+            }
+        }
+        Self::new((fps * 1000.0).round() as i64, 1000)
     }
 
     pub fn is_zero(&self) -> bool {
@@ -153,6 +166,9 @@ pub struct InsvInfo {
     pub video_streams: Vec<StreamInfo>,
     pub has_audio: bool,
     pub full_range: bool,
+    /// A still photo: every frame is the same picture, and `duration`, `fps` and
+    /// `nb_frames` are nominal (see [`InsvInfo::set_photo_timing`]).
+    pub photo: bool,
     pub camera: String,
     pub serial: String,
     pub firmware: String,
@@ -160,7 +176,20 @@ pub struct InsvInfo {
     pub metadata: Metadata,
 }
 
+/// Nominal frame rate of a photo, for clips made from it.
+pub const PHOTO_FPS: Rational = Rational { num: 30, den: 1 };
+/// Nominal length of a photo in seconds (longer if a project's clips need it).
+pub const PHOTO_DURATION: f64 = 30.0;
+
 impl InsvInfo {
+    /// Give a photo a frame rate and make it last at least `min_duration` seconds.
+    pub fn set_photo_timing(&mut self, fps: Rational, min_duration: f64) {
+        debug_assert!(self.photo);
+        self.fps = fps;
+        self.duration = min_duration.max(PHOTO_DURATION);
+        self.nb_frames = (self.duration * fps.as_f64()).ceil() as u64;
+    }
+
     pub fn frame_duration(&self) -> f64 {
         self.fps.den as f64 / self.fps.num as f64
     }
@@ -184,6 +213,10 @@ impl InsvInfo {
             parts.push(format!("fw {}", self.firmware));
         }
         parts.push(format!("{}px/lens", self.lens_size));
+        if self.photo {
+            parts.push("photo".into());
+            return parts.join(" · ");
+        }
         parts.push(format!("{:.3} fps", self.fps.as_f64()));
         parts.push(fmt_duration(self.duration));
         parts.join(" · ")
@@ -201,9 +234,22 @@ pub fn fmt_duration(sec: f64) -> String {
     }
 }
 
+/// Whether the file starts like a JPEG (an .insp photo).
+fn is_jpeg(path: &Path) -> Result<bool> {
+    let mut fh = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut magic = Vec::new();
+    fh.by_ref().take(3).read_to_end(&mut magic)?;
+    Ok(magic == [0xff, 0xd8, 0xff])
+}
+
 pub fn ffprobe(path: &Path) -> Result<Value> {
+    ffprobe_as(path, &[])
+}
+
+fn ffprobe_as(path: &Path, input_args: &[&str]) -> Result<Value> {
     let out = Command::new("ffprobe")
         .args(["-v", "error", "-show_format", "-show_streams", "-of", "json"])
+        .args(input_args)
         .arg(path)
         .output()
         .context("running ffprobe (is ffmpeg installed?)")?;
@@ -229,7 +275,9 @@ fn jf64(v: &Value, key: &str) -> Option<f64> {
 pub fn probe(path: impl AsRef<Path>) -> Result<InsvInfo> {
     let path = path.as_ref();
     let name = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let data = ffprobe(path)?;
+    let photo = is_jpeg(path)?;
+    // ffmpeg doesn't know the .insp extension, so name the format.
+    let data = ffprobe_as(path, if photo { &["-f", "jpeg_pipe"] } else { &[] })?;
     let format = data.get("format").cloned().unwrap_or(Value::Null);
     let fmt_dur = jf64(&format, "duration").unwrap_or(0.0);
     let mut vstreams = Vec::new();
@@ -292,7 +340,7 @@ pub fn probe(path: impl AsRef<Path>) -> Result<InsvInfo> {
         .iter()
         .filter_map(|f| meta.get(f).and_then(PbValue::as_str).filter(|v| !v.is_empty()).map(|v| (*f, v.to_string())))
         .collect();
-    Ok(InsvInfo {
+    let mut info = InsvInfo {
         path: path.to_path_buf(),
         duration: if v0.duration > 0.0 { v0.duration } else { fmt_dur },
         fps: v0.fps,
@@ -302,12 +350,17 @@ pub fn probe(path: impl AsRef<Path>) -> Result<InsvInfo> {
         video_streams,
         has_audio,
         full_range,
+        photo,
         camera: s(F_CAMERA),
         serial: s(F_SERIAL),
         firmware: s(F_FIRMWARE),
         calibration,
         metadata: meta,
-    })
+    };
+    if photo {
+        info.set_photo_timing(PHOTO_FPS, 0.0);
+    }
+    Ok(info)
 }
 
 const MAX_TRAILER_RECORDS: usize = 64;

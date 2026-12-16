@@ -1,4 +1,4 @@
-//! Gyro stabilisation and horizon lock from the motion data in the .insv trailer.
+//! Gyro stabilisation and horizon lock from the motion data in the .insv/.insp trailer.
 //!
 //! The camera stores accelerometer and gyro samples at 1 kHz. Integrating the gyro
 //! gives the camera's orientation for every frame; the accelerometer, averaged over
@@ -14,7 +14,8 @@ use std::path::Path;
 use anyhow::{anyhow, bail, ensure, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::insv::{varint, InsvInfo, PbValue, TRAILER_MAGIC};
+use crate::insv::{read_trailer_records, varint, InsvInfo, PbValue, TRAILER_MAGIC};
+use crate::lens::track_reversed;
 use crate::mat::{self, Vec3};
 use crate::project::view_matrix;
 use crate::Mat3;
@@ -210,6 +211,11 @@ fn read_indexed(path: &Path, want: &[u8]) -> Result<Vec<(u8, Vec<u8>)>> {
     // The last record (id 0) lists the others: id u8, format u8, size u32, offset u32.
     let hdr = read(len - TAIL - 6, 6)?;
     let size = u32_at(&hdr, 2);
+    if hdr[..2] != [0, 0] {
+        // Photos have no index: walk the records instead.
+        let recs = read_trailer_records(path)?;
+        return recs.into_iter().filter(|r| want.contains(&r.1)).map(|(_, id, off, n)| Ok((id, read(off, n)?))).collect();
+    }
     ensure!(hdr[..2] == [0, 0] && size + TAIL + 6 <= len - start, "the trailer has no index");
     let index = read(len - TAIL - 6 - size, size)?;
     let mut out = Vec::new();
@@ -257,15 +263,20 @@ fn imu_ranges(info: &InsvInfo) -> (f64, f64) {
 /// The axes were measured on X5 footage by matching the gyro to the rotation seen
 /// in the picture (both lens resolutions, 30-60 fps). The body frame is left-handed
 /// (x right, y up, z forward), hence the opposite signs for the two sensors.
-fn parse_imu(b: &[u8], (acc_g, gyro_dps): (f64, f64)) -> Vec<Sample> {
+///
+/// "Forward" is the lens in the left half of the frame. In those videos that is
+/// calibration lens 1; `lens0_left` says it is the other one (photos), which turns
+/// the body frame half way round its y axis.
+fn parse_imu(b: &[u8], (acc_g, gyro_dps): (f64, f64), lens0_left: bool) -> Vec<Sample> {
     let (ka, kg) = (acc_g / 32768.0, (gyro_dps / 32768.0).to_radians());
+    let f = if lens0_left { -1.0 } else { 1.0 };
     b.as_chunks::<20>().0.iter()
         .map(|c| {
             let v = |i: usize| u16::from_le_bytes([c[8 + 2 * i], c[9 + 2 * i]]) as f64 - 32768.0;
             Sample {
                 t: u64::from_le_bytes(c[..8].try_into().unwrap()) as f64 * 1e-6,
-                acc: [v(2) * ka, -v(0) * ka, v(1) * ka],
-                gyro: [-v(5) * kg, v(3) * kg, -v(4) * kg],
+                acc: [f * v(2) * ka, -v(0) * ka, f * v(1) * ka],
+                gyro: [-f * v(5) * kg, v(3) * kg, -f * v(4) * kg],
             }
         })
         .collect()
@@ -291,7 +302,7 @@ impl MotionTrack {
         let first = info.metadata.get(&F_FIRST_FRAME_US).and_then(PbValue::as_int).ok_or_else(|| anyhow!("no frame timing in this file"))?;
         let recs = read_indexed(&info.path, &[R_IMU, R_EXPOSURE])?;
         let rec = |id: u8| recs.iter().find(|r| r.0 == id).map(|r| r.1.as_slice());
-        let samples = parse_imu(rec(R_IMU).ok_or_else(|| anyhow!("no gyro data in this file"))?, imu_ranges(info));
+        let samples = parse_imu(rec(R_IMU).ok_or_else(|| anyhow!("no gyro data in this file"))?, imu_ranges(info), !track_reversed(&info.metadata));
         // Per-frame (time, exposure time), used to find the middle of each exposure.
         let exposure: Vec<(f64, f64)> = rec(R_EXPOSURE)
             .unwrap_or_default()
@@ -302,7 +313,8 @@ impl MotionTrack {
             })
             .filter(|e| (0.0..0.2).contains(&e.1))
             .collect();
-        let times: Vec<f64> = (0..info.nb_frames)
+        // A photo is one moment, however many frames are made from it.
+        let times: Vec<f64> = (0..if info.photo { 1 } else { info.nb_frames })
             .map(|i| {
                 let t = first as f64 * 1e-6 + info.frame_to_time(i);
                 let j = exposure.partition_point(|e| e.0 < t - 0.5 * info.frame_duration()).min(exposure.len().saturating_sub(1));
@@ -612,8 +624,19 @@ mod tests {
         for v in [32768u16 - 1024, 32768, 32768, 32768 + 16384, 32768, 32768] {
             b.extend(v.to_le_bytes());
         }
-        let s = parse_imu(&b, (32.0, 2000.0))[0];
+        let s = parse_imu(&b, (32.0, 2000.0), false)[0];
         assert_eq!((s.t, s.acc), (1.0, [0.0, 1.0, 0.0]));
         assert!((s.gyro[1].to_degrees() - 1000.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn imu_axes_turn_with_the_left_lens() {
+        let mut b = 0u64.to_le_bytes().to_vec();
+        for v in [32000u16, 33000, 34000, 35000, 36000, 37000] {
+            b.extend(v.to_le_bytes());
+        }
+        let (a, p) = (parse_imu(&b, (32.0, 2000.0), false)[0], parse_imu(&b, (32.0, 2000.0), true)[0]);
+        assert_eq!(p.acc, [-a.acc[0], a.acc[1], -a.acc[2]]);
+        assert_eq!(p.gyro, [-a.gyro[0], a.gyro[1], -a.gyro[2]]);
     }
 }

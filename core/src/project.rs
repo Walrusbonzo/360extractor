@@ -14,12 +14,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::gyro::StabSettings;
+use crate::insv::{InsvInfo, Rational, PHOTO_FPS};
 use crate::mat::{self, IDENTITY};
 use crate::{AudioCodec, Mat3, Projection};
 
 /// Value of the `"format"` key of a project file.
 pub const FORMAT: &str = "ext360-project";
 pub const VERSION: u32 = 1;
+const PHOTO_FPS_RANGE: std::ops::RangeInclusive<f64> = 1.0..=240.0;
 
 /// View direction and zoom.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -418,13 +420,15 @@ pub struct Project {
     /// Gyro stabilisation. When on, views are relative to the stabilised frame
     /// (see [`crate::gyro::Stabilizer`]) instead of `level`.
     pub stab: StabSettings,
+    /// Frame rate of clips made from a photo (None = 30). Not used for videos.
+    pub photo_fps: Option<f64>,
     /// Where the project file lives (not serialised).
     pub path: Option<PathBuf>,
 }
 
 impl Default for Project {
     fn default() -> Self {
-        Project { source: String::new(), clips: Vec::new(), export: ExportSettings::default(), level: IDENTITY, stab: StabSettings::default(), path: None }
+        Project { source: String::new(), clips: Vec::new(), export: ExportSettings::default(), level: IDENTITY, stab: StabSettings::default(), photo_fps: None, path: None }
     }
 }
 
@@ -448,6 +452,21 @@ impl Project {
         let m = mat::mul(&self.level, &view.matrix());
         self.level = IDENTITY;
         view_from_matrix(&m, view.fov)
+    }
+
+    /// Give a photo this project's frame rate and room for all its clips.
+    /// Does nothing for videos.
+    pub fn apply_photo_timing(&self, info: &mut InsvInfo) -> Result<()> {
+        if !info.photo {
+            return Ok(());
+        }
+        let fps = self.photo_fps.map_or(PHOTO_FPS, Rational::from_fps);
+        if !PHOTO_FPS_RANGE.contains(&fps.as_f64()) {
+            bail!("a photo's frame rate must be {} to {} fps", PHOTO_FPS_RANGE.start(), PHOTO_FPS_RANGE.end());
+        }
+        let end = self.clips.iter().map(|c| c.end).fold(0.0, f64::max);
+        info.set_photo_timing(fps, end);
+        Ok(())
     }
 
     pub fn clip_by_id(&self, id: &str) -> Option<&Clip> {
@@ -475,6 +494,7 @@ impl Project {
             export: self.export.clone(),
             level: self.level.iter().flatten().map(|&v| round_to(v, 9)).collect(),
             stabilization: (!self.stab.is_off()).then_some(self.stab),
+            photo_fps: self.photo_fps,
             clips: self.clips.iter().map(Clip::to_json).collect(),
         };
         serde_json::to_string_pretty(&wire).expect("project serialises")
@@ -498,6 +518,7 @@ impl Project {
             export: w.export,
             level,
             stab: w.stabilization.unwrap_or_default(),
+            photo_fps: w.photo_fps,
             path: None,
         })
     }
@@ -565,6 +586,8 @@ struct ProjectJson {
     level: Vec<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stabilization: Option<StabSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    photo_fps: Option<f64>,
     #[serde(default)]
     clips: Vec<ClipJson>,
 }
@@ -858,5 +881,22 @@ mod tests {
         assert_eq!(p.clips_at(0.5).len(), 2);
         let id = p.clips[1].id.clone();
         assert_eq!(p.clip_by_id(&id).unwrap().name, "x");
+    }
+
+    #[test]
+    fn photo_fps_round_trip() {
+        let mut p = Project::new("/x/IMG.insp");
+        assert!(!p.to_json_string().contains("photo_fps")); // files for videos are unchanged
+        p.photo_fps = Some(59.94);
+        let back = Project::from_json(&serde_json::from_str(&p.to_json_string()).unwrap()).unwrap();
+        assert_eq!(back.photo_fps, Some(59.94));
+    }
+
+    #[test]
+    fn decimal_frame_rates() {
+        assert_eq!(Rational::from_fps(59.94), Rational::new(60000, 1001));
+        assert_eq!(Rational::from_fps(23.976), Rational::new(24000, 1001));
+        assert_eq!(Rational::from_fps(25.0), Rational::new(25, 1));
+        assert_eq!(Rational::from_fps(12.5), Rational::new(25, 2));
     }
 }

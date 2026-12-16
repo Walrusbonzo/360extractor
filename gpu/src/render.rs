@@ -42,8 +42,8 @@ pub fn generic_lens_values() -> Uniforms {
     v
 }
 
-/// Sub-samples per axis so wide, small outputs of big frames don't alias.
-pub fn supersampling(proj: Projection, fov_deg: f64, out_w: u32, lens_px: u32) -> u32 {
+/// Source pixels per output pixel (along one axis, at the centre of the picture).
+fn reduction(proj: Projection, fov_deg: f64, out_w: u32, lens_px: u32) -> f64 {
     let src_px_per_rad = lens_px as f64 / 200f64.to_radians();
     let w = out_w as f64;
     let out_px_per_rad = match proj {
@@ -51,7 +51,17 @@ pub fn supersampling(proj: Projection, fov_deg: f64, out_w: u32, lens_px: u32) -
         Projection::Stereographic => (w / 2.0) / (2.0 * (fov_deg.min(350.0).to_radians() / 4.0).tan()),
         Projection::Rectilinear => (w / 2.0) / (fov_deg.min(179.0).to_radians() / 2.0).tan(),
     };
-    let ratio = src_px_per_rad / out_px_per_rad.max(1e-3);
+    src_px_per_rad / out_px_per_rad.max(1e-3)
+}
+
+/// Like [`supersampling`], with enough sub-samples for large photos shown small (tiny planets).
+pub fn fine_supersampling(proj: Projection, fov_deg: f64, out_w: u32, lens_px: u32) -> u32 {
+    supersampling(proj, fov_deg, out_w, lens_px).max(reduction(proj, fov_deg, out_w, lens_px).round().min(8.0) as u32)
+}
+
+/// Sub-samples per axis so wide, small outputs of big frames don't alias.
+pub fn supersampling(proj: Projection, fov_deg: f64, out_w: u32, lens_px: u32) -> u32 {
+    let ratio = reduction(proj, fov_deg, out_w, lens_px);
     if ratio < 1.5 {
         1
     } else if ratio < 2.5 {

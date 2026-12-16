@@ -100,10 +100,7 @@ impl Viewer {
 
     pub fn show_frame(&mut self, frame: crate::decode::Decoded) {
         if let Some(r) = self.renderer.as_mut() {
-            let lens_px = match &frame {
-                crate::decode::Decoded::Cpu(f) => f.lens_px,
-                crate::decode::Decoded::Gpu(f) => f.lens_px,
-            };
+            let lens_px = frame.lens_px();
             let index = frame.index();
             if let Err(e) = frame.upload(r) {
                 self.render_error = format!("{e:#}");
@@ -228,7 +225,7 @@ impl Viewer {
         }
         if !self.has_frame {
             let msg = if !self.has_source {
-                "Open an Insta360 .insv file (File ▸ Open, or drag it here)".to_string()
+                "Open an Insta360 .insv video or .insp photo (File ▸ Open, or drag it here)".to_string()
             } else if !self.render_error.is_empty() {
                 self.render_error.clone()
             } else {

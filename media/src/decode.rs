@@ -218,6 +218,14 @@ pub fn filter_args(info: &InsvInfo, lens_px: u32, hw: HwAccel) -> Vec<String> {
     let full = s == info.lens_size;
     let dl = "hwdownload,format=nv12";
     let dual = info.layout == Layout::DualStream;
+    if info.photo {
+        // JPEG uses the BT.601 matrix; the renderer expects BT.709.
+        let fc = format!(
+            "[0:v:0]scale={}:{s}:flags=bilinear+accurate_rnd:in_color_matrix=bt601:out_color_matrix=bt709:in_range=pc:out_range=pc,format=nv12[out]",
+            2 * s
+        );
+        return vec!["-filter_complex".into(), fc, "-map".into(), "[out]".into()];
+    }
     let fc = if hw.is_gpu() {
         if !dual {
             format!("[0:v:0]{},{dl}[out]", gpu_scale(hw, 2 * s, s))
@@ -267,6 +275,9 @@ pub fn decode_command(
         if !accurate {
             args.push("-noaccurate_seek".into());
         }
+    }
+    if info.photo {
+        args.extend(["-f".into(), "jpeg_pipe".into()]);
     }
     args.extend(["-i".into(), path_str(&info.path)]);
     args.extend(filter_args(info, lens_px, hw));

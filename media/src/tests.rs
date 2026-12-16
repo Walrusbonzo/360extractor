@@ -37,6 +37,7 @@ pub(crate) fn info(layout: Layout) -> InsvInfo {
         video_streams: streams,
         has_audio: true,
         full_range: true,
+        photo: false,
         camera: String::new(),
         serial: String::new(),
         firmware: String::new(),

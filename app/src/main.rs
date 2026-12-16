@@ -1,9 +1,10 @@
-//! 360 Extractor: Insta360 .insv editor and command-line exporter.
+//! 360 Extractor: Insta360 .insv/.insp editor and command-line exporter.
 //!
-//!   ext360 [video.insv | project.e360]          open the editor
+//!   ext360 [video.insv | photo.insp | project.e360]   open the editor
 //!   ext360 info video.insv                       show camera/stream info
 //!   ext360 remux video.insv out.mp4              lossless MP4 (stream copy)
 //!   ext360 equirect video.insv out.mp4 [...]     360° equirectangular MP4 for VLC/YouTube
+//!   ext360 still video.insv out.jpg [...]        one or more reframed still images
 //!   ext360 export project.e360 [--out DIR]       render a project's clips
 
 mod decode;
@@ -25,7 +26,7 @@ use ext360_core::{AudioCodec, Projection};
 use ext360_media::{self as media, HwAccel};
 
 #[derive(Parser)]
-#[command(name = "ext360", about = "Insta360 .insv clip extractor / reframer")]
+#[command(name = "ext360", about = "Insta360 .insv/.insp clip extractor / reframer")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -86,6 +87,57 @@ enum Cmd {
         #[arg(long, default_value = "copy", value_parser = audio_names())]
         audio: String,
     },
+    /// Reframed still image(s) from a video or an .insp photo
+    ///
+    /// With several times (--time repeated, or --every) the time in seconds is added to each
+    /// file name: out.jpg becomes out_00012.500.jpg. Every file written is printed.
+    Still {
+        /// .insv video or .insp photo
+        input: PathBuf,
+        /// Output file, .jpg or .png
+        out: PathBuf,
+        /// Time in the video in seconds; repeat for several images (default: 0)
+        #[arg(long, conflicts_with = "every")]
+        time: Vec<f64>,
+        /// One image every this many seconds, from --start to --end
+        #[arg(long)]
+        every: Option<f64>,
+        /// First time for --every
+        #[arg(long, default_value_t = 0.0, requires = "every")]
+        start: f64,
+        /// Last time for --every (default: the end of the video)
+        #[arg(long, requires = "every")]
+        end: Option<f64>,
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        yaw: f64,
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        pitch: f64,
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        roll: f64,
+        /// Horizontal field of view in degrees: 10 to 160, or to 330 for stereographic (equirect is always 360)
+        #[arg(long, default_value_t = 90.0)]
+        fov: f64,
+        #[arg(long, default_value = "rectilinear", value_parser = projection_names())]
+        projection: String,
+        /// Image size (default: 1920x1080, or 5760x2880 for equirect)
+        #[arg(long, value_name = "WxH", value_parser = parse_size)]
+        size: Option<(u32, u32)>,
+        /// Gyro stabilisation, as in `equirect` (no effect on photos)
+        #[arg(long, default_value = "off", value_parser = stab_names())]
+        stabilize: String,
+        /// Smoothing time in seconds for --stabilize smooth (0.1 to 5)
+        #[arg(long, default_value_t = 1.0)]
+        smoothness: f64,
+        /// Keep the horizon level using the camera's motion sensors
+        #[arg(long)]
+        horizon_lock: bool,
+        /// Correct rolling-shutter skew using the camera's motion sensors
+        #[arg(long)]
+        rolling_shutter: bool,
+        /// GPU decode backend (videos)
+        #[arg(long, default_value = "auto", value_parser = hw_names())]
+        hwaccel: String,
+    },
     /// Render the clips of a saved project
     Export {
         project: PathBuf,
@@ -108,7 +160,35 @@ enum Cmd {
         /// Override the project's audio: copy, pcm16 or pcm24
         #[arg(long, value_parser = audio_names())]
         audio: Option<String>,
+        /// Frame rate when the project's source is a photo, e.g. 59.94 (default: the project's photo_fps, or 30)
+        #[arg(long)]
+        fps: Option<f64>,
     },
+}
+
+/// "1920x1080"
+fn parse_size(s: &str) -> Result<(u32, u32), String> {
+    let parse = |v: &str| v.trim().parse::<u32>().ok().filter(|n| (16..=16384).contains(n));
+    s.split_once(['x', 'X'])
+        .and_then(|(w, h)| Some((parse(w)?, parse(h)?)))
+        .ok_or_else(|| "expected WIDTHxHEIGHT, each 16 to 16384".into())
+}
+
+/// `out` with the time in it, zero-padded so that names sort by time.
+fn timed_name(out: &Path, t: f64) -> PathBuf {
+    let stem = out.file_stem().unwrap_or_default().to_string_lossy();
+    let ext = out.extension().unwrap_or_default().to_string_lossy();
+    out.with_file_name(format!("{stem}_{t:09.3}.{ext}"))
+}
+
+/// Times from `start` to `end` inclusive, `step` apart.
+fn times_every(start: f64, end: f64, step: f64) -> Vec<f64> {
+    let n = ((end - start) / step + 1e-6).floor().max(0.0) as u64;
+    (0..=n).map(|i| start + i as f64 * step).collect()
+}
+
+fn projection_names() -> clap::builder::PossibleValuesParser {
+    clap::builder::PossibleValuesParser::new(Projection::ALL.map(Projection::name))
 }
 
 fn hw_names() -> clap::builder::PossibleValuesParser {
@@ -152,14 +232,21 @@ fn run(cmd: Cmd) -> Result<()> {
             let i = probe(&video)?;
             println!("{}", i.describe());
             let serial = if i.serial.is_empty() { "?" } else { &i.serial };
-            println!("layout: {}, frames: {}, audio: {}, serial: {serial}", i.layout.name(), i.nb_frames, i.has_audio);
-            let works: Vec<_> = media::AUTO_ORDER.iter().filter(|h| media::hwaccel_works(&i, **h)).map(|h| h.name()).collect();
+            if i.photo {
+                println!("layout: {}, serial: {serial}", i.layout.name());
+            } else {
+                println!("layout: {}, frames: {}, audio: {}, serial: {serial}", i.layout.name(), i.nb_frames, i.has_audio);
+            }
+            let works: Vec<_> = media::AUTO_ORDER.iter().filter(|h| !i.photo && media::hwaccel_works(&i, **h)).map(|h| h.name()).collect();
             let (dec, note) = decode::Decode::choose(&i, HwAccel::from_name(&hwaccel));
             match MotionTrack::load(&i) {
+                Ok(_) if i.photo => println!("horizon lock: available"),
                 Ok(_) => println!("stabilisation: available"),
                 Err(e) => println!("stabilisation: unavailable ({e:#})"),
             }
-            println!("GPU decoding (ffmpeg): {}", if works.is_empty() { "none".into() } else { works.join(", ") });
+            if !i.photo {
+                println!("GPU decoding (ffmpeg): {}", if works.is_empty() { "none".into() } else { works.join(", ") });
+            }
             println!("decoding with: {}{}", dec.label(), note.map(|n| format!(" ({n})")).unwrap_or_default());
             println!("encoders: {}", media::available_encoders().join(", "));
             for (f, s) in &i.calibration {
@@ -173,6 +260,9 @@ fn run(cmd: Cmd) -> Result<()> {
         }
         Cmd::Equirect { video, out, width, yaw, pitch, roll, stabilize, smoothness, horizon_lock, rolling_shutter, start, end, encoder, hwaccel, quality, prores_profile, audio } => {
             let info = probe(&video)?;
+            if info.photo && end.is_none() {
+                bail!("this is a photo: use `ext360 still --projection equirect`, or give --end for a video of it");
+            }
             let clip = render::full_equirect_clip(&info, View::new(yaw, pitch, roll, 360.0), start, end);
             let stab = StabSettings { mode: StabMode::from_name(&stabilize).unwrap_or_default(), horizon: horizon_lock, smoothness, rolling_shutter };
             let stab = render::stabilizer(&info, &stab, &ext360_core::mat::IDENTITY)?;
@@ -205,9 +295,71 @@ fn run(cmd: Cmd) -> Result<()> {
             render::render_clip(&info, &job, &mut console_progress("360°"), None)?;
             println!("{}", out2.display());
         }
-        Cmd::Export { project, out, clip, equirect_width, encoder, hwaccel, prores_profile, audio } => {
-            let proj = Project::load(&project)?;
-            let info = probe(&proj.source)?;
+        Cmd::Still {
+            input, out, time, every, start, end, yaw, pitch, roll, fov, projection, size, stabilize, smoothness, horizon_lock, rolling_shutter, hwaccel,
+        } => {
+            if !render::is_still_path(&out) {
+                bail!("{}: the output must be a .jpg or .png file", out.display());
+            }
+            let projection = Projection::from_name(&projection).unwrap_or_default();
+            let (lo, hi) = projection.fov_limits();
+            let fov = if projection == Projection::Equirect { 360.0 } else { fov };
+            if !(lo..=hi).contains(&fov) {
+                bail!("--fov must be {lo} to {hi} for {}", projection.name());
+            }
+            let equirect = projection == Projection::Equirect;
+            let (width, height) = size.unwrap_or(if equirect { (5760, 2880) } else { (1920, 1080) });
+            if equirect && width != 2 * height {
+                bail!("an equirect image must be twice as wide as it is high, e.g. --size 5760x2880");
+            }
+            let info = probe(&input)?;
+            if info.photo && (!time.is_empty() || every.is_some()) {
+                bail!("--time and --every are for videos; this is a photo");
+            }
+            let times = match every {
+                Some(step) => {
+                    if !(step.is_finite() && step > 0.0) {
+                        bail!("--every must be more than 0");
+                    }
+                    // The last frame starts one frame before the end.
+                    let last = info.frame_to_time(info.nb_frames.saturating_sub(1));
+                    if !(0.0..=last).contains(&start) || end.is_some_and(|e| !(start..).contains(&e)) {
+                        bail!("--start and --end must be inside the video (0 to {:.3} s)", info.duration);
+                    }
+                    times_every(start, end.unwrap_or(last).min(last), step)
+                }
+                None if time.is_empty() => vec![0.0],
+                None => time,
+            };
+            if let Some(t) = times.iter().find(|t| !(0.0..=info.duration).contains(*t)) {
+                bail!("time {t} is outside the video (0 to {:.3} s)", info.duration);
+            }
+            let stab = StabSettings { mode: StabMode::from_name(&stabilize).unwrap_or_default(), horizon: horizon_lock, smoothness, rolling_shutter };
+            let stab = render::stabilizer(&info, &stab, &ext360_core::mat::IDENTITY)?;
+            let (decode, note) = decode::Decode::choose(&info, HwAccel::from_name(&hwaccel));
+            if let Some(n) = note {
+                eprintln!("note: {n}");
+            }
+            let mut renderer = render::new_renderer()?;
+            renderer.configure(info.full_range, render::lens_setup(&info));
+            let still = render::StillView { view: View::new(yaw, pitch, roll, fov), projection, width, height, stab, decode };
+            let many = times.len() > 1 || every.is_some();
+            for t in times {
+                let path = if many { timed_name(&out, t) } else { out.clone() };
+                render::render_still(&info, &still, info.time_to_frame(t), &path, &mut renderer)?;
+                println!("{}", path.display());
+            }
+        }
+        Cmd::Export { project, out, clip, equirect_width, encoder, hwaccel, prores_profile, audio, fps } => {
+            let mut proj = Project::load(&project)?;
+            let mut info = probe(&proj.source)?;
+            if fps.is_some() {
+                if !info.photo {
+                    bail!("--fps is only for photos; a video keeps its own frame rate");
+                }
+                proj.photo_fps = fps;
+            }
+            proj.apply_photo_timing(&mut info)?;
             let s = &proj.export;
             let stab = render::stabilizer(&info, &proj.stab, &proj.level)?;
             let out_dir = out
@@ -275,7 +427,7 @@ fn init_native_decode() {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let sub = args.get(1).map(String::as_str);
-    if !matches!(sub, Some("info" | "remux" | "equirect" | "export" | "-h" | "--help" | "help")) {
+    if !matches!(sub, Some("info" | "remux" | "equirect" | "still" | "export" | "-h" | "--help" | "help")) {
         init_native_decode();
         return match ui::run(args.get(1).map(PathBuf::from)) {
             Ok(()) => ExitCode::SUCCESS,
@@ -297,5 +449,20 @@ fn main() -> ExitCode {
             }
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn still_names_and_times() {
+        assert_eq!(timed_name(Path::new("/a/b.c.jpg"), 12.5), PathBuf::from("/a/b.c_00012.500.jpg"));
+        assert_eq!(times_every(1.0, 2.0, 0.5), [1.0, 1.5, 2.0]);
+        assert_eq!(times_every(0.0, 0.3, 0.1).len(), 4); // despite rounding
+        assert_eq!(times_every(0.0, 1.0, 5.0), [0.0]);
+        assert_eq!(parse_size("1920x1080"), Ok((1920, 1080)));
+        assert!(parse_size("1920").is_err() && parse_size("0x100").is_err() && parse_size("99999x100").is_err());
     }
 }

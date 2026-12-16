@@ -271,9 +271,9 @@ impl App {
             After::OpenProject(p) => self.open_project(&p),
             After::OpenVideoDialog => {
                 if let Some(p) = rfd::FileDialog::new()
-                    .set_title("Open Insta360 video")
+                    .set_title("Open Insta360 video or photo")
                     .set_directory(self.start_dir())
-                    .add_filter("Insta360 video", &["insv", "INSV", "mp4", "MP4"])
+                    .add_filter("Insta360 video or photo", &["insv", "INSV", "insp", "INSP", "mp4", "MP4"])
                     .add_filter("All files", &["*"])
                     .pick_file()
                 {
@@ -298,10 +298,16 @@ impl App {
     }
 
     fn open_video(&mut self, path: &Path, project: Option<Project>) -> bool {
-        let info = match probe(path) {
+        let probed = probe(path).and_then(|mut i| {
+            if let Some(p) = &project {
+                p.apply_photo_timing(&mut i)?;
+            }
+            Ok(i)
+        });
+        let info = match probed {
             Ok(i) => Arc::new(i),
             Err(e) => {
-                self.error("Could not open video", format!("{}\n\n{e:#}", path.display()));
+                self.error("Could not open file", format!("{}\n\n{e:#}", path.display()));
                 return false;
             }
         };
@@ -371,9 +377,9 @@ impl App {
                 src = alt;
             } else {
                 match rfd::FileDialog::new()
-                    .set_title(format!("Locate source video ({})", src.display()))
+                    .set_title(format!("Locate source file ({})", src.display()))
                     .set_directory(path.parent().unwrap_or(Path::new("/")))
-                    .add_filter("Insta360 video", &["insv", "mp4"])
+                    .add_filter("Insta360 video or photo", &["insv", "insp", "mp4"])
                     .pick_file()
                 {
                     Some(p) => src = p,
@@ -443,6 +449,9 @@ impl App {
     }
 
     fn check_decoder_pref(&mut self) {
+        if self.decode == Decode::Photo {
+            return; // always decoded on the CPU, once
+        }
         if let Some(pref) = self.hw_pref().filter(|p| *p != self.decode.pipe_hw()) {
             self.status(format!("{} isn't available for this file here; using {}.", pref.label(), self.decode.label()), 10);
         }
@@ -532,7 +541,9 @@ impl App {
                 Poll::Frame(f) => {
                     self.play_t0 = Some(Instant::now());
                     self.play_idx0 = f.index();
-                    self.audio.start(&info.path, info.frame_to_time(f.index()));
+                    if info.has_audio {
+                        self.audio.start(&info.path, info.frame_to_time(f.index()));
+                    }
                     self.display(f);
                 }
             }
@@ -682,7 +693,7 @@ impl App {
         self.settings.save();
         self.audio.set_muted(on);
         if !on && self.playing {
-            if let Some(info) = &self.info {
+            if let Some(info) = self.info.as_ref().filter(|i| i.has_audio) {
                 self.audio.start(&info.path, self.time());
             }
         }
@@ -1101,7 +1112,8 @@ impl App {
     }
 
     fn export_full(&mut self) {
-        if self.info.is_none() {
+        // A photo has no "whole video".
+        if self.info.as_ref().is_none_or(|i| i.photo) {
             return;
         }
         let has_marks = self.mark_in.is_some() && self.mark_out.is_some();
@@ -1407,9 +1419,10 @@ impl App {
     // ================================================================== layout
     fn menus(&mut self, ui: &mut egui::Ui) {
         let has = self.info.is_some();
+        let photo = self.info.as_ref().is_some_and(|i| i.photo);
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("File", |ui| {
-                if ui.add(egui::Button::new("Open video…").shortcut_text("Ctrl+O")).clicked() {
+                if ui.add(egui::Button::new("Open video or photo…").shortcut_text("Ctrl+O")).clicked() {
                     self.request(After::OpenVideoDialog);
                 }
                 if ui.add(egui::Button::new("Open project…").shortcut_text("Ctrl+Shift+O")).clicked() {
@@ -1426,7 +1439,7 @@ impl App {
                     self.export_clips();
                 }
                 if ui
-                    .add_enabled(has, egui::Button::new("Export full video (lossless MP4 / 360°)…").shortcut_text("Ctrl+Shift+E"))
+                    .add_enabled(has && !photo, egui::Button::new("Export full video (lossless MP4 / 360°)…").shortcut_text("Ctrl+Shift+E"))
                     .clicked()
                 {
                     self.export_full();
